@@ -140,6 +140,13 @@ objects (reuse of a name within one attempt). Downstream jobs should read the
 `s3-uri` output instead of rebuilding the key. The default stays as-is because
 existing consumers download from the `<run_id>/<name>/` key directly.
 
+For a single directory with `per-attempt: 'true'`, set
+`directory-attempts: '3'` to allow up to three transfers in one action
+step. The default is one and the maximum is four. Keep the source directory
+unchanged during the step. A retry uses `aws s3 sync --size-only` to send
+missing files and replace objects of the wrong size, then checks the entire
+upload. A separate invocation still refuses an occupied attempt prefix.
+
 The action installs the aws CLI if the runner or container lacks it (apt/apk/
 dnf/yum/pip/brew), so it works inside the slim `container:` images the navit
 builds use.

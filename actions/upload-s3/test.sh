@@ -21,6 +21,7 @@ cat > "$TMP/bin/aws" <<'STUB'
 [ "$1" = "--version" ] && { echo "aws-cli/1.0 (stub)"; exit 0; }
 # A local stand-in for the bucket: s3://<bucket>/<key> lives at $STORE/<bucket>/<key>.
 if [ "$2" = "ls" ]; then
+  [ -n "${STUB_LIST_FAIL:-}" ] && exit 1
   p="${3#s3://}"; p="${p%/}"
   [ -d "$STORE/$p" ] || exit 0
   (cd "$STORE" && find "$p" -type f) | while IFS= read -r k; do
@@ -37,10 +38,24 @@ echo "$*" >> "$CALLS"
 # aws-cli 2.36 after a no-response timeout: exit 0, nothing stored.
 [ -n "${STUB_DROP:-}" ] && exit 0
 dst="$STORE/${4#s3://}"
+if [ "$2" = sync ]; then
+  [ "$5" = --size-only ] && [ "$7" = --endpoint-url ] && [ "$8" = https://e ] || exit 9
+  [ -z "${STUB_FAIL_SYNC:-}" ] || exit 1
+  [ -z "${STUB_IGNORE_SYNC:-}" ] || exit 0
+  mkdir -p "$dst" && cp -RL "$3"/. "$dst"/
+  exit $?
+fi
+if [ -n "${STUB_PARTIAL:-}" ]; then
+  mkdir -p "$dst"
+  cp "$3/r1.txt" "$dst/"
+  printf x > "$dst/empty.txt"
+  exit "$STUB_PARTIAL"
+fi
 if [ "$5" = "--recursive" ]; then mkdir -p "$dst" && cp -RL "$3"/. "$dst"/
 else mkdir -p "$(dirname "$dst")" && cp -L "$3" "$dst"; fi
 STUB
-chmod +x "$TMP/bin/aws"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/sleep"
+chmod +x "$TMP/bin/aws" "$TMP/bin/sleep"
 
 python3 -c "
 import yaml,sys
@@ -130,6 +145,44 @@ STUB_DENY=1 PER=true run art evidence.txt
 ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "per-attempt fails, uploading nothing, if it cannot check the prefix"
 PER=true ATTEMPT= run art evidence.txt;   ok "$RC" 1 "per-attempt without GITHUB_RUN_ATTEMPT fails"
 PER=yes run art evidence.txt;             ok "$RC" 1 "per-attempt rejects values other than true/false"
+
+# In-step recovery is restricted to a fresh, write-once directory.
+ok "$(python3 -c "
+import yaml
+a = yaml.safe_load(open('$HERE/action.yml'))
+print(a['inputs']['directory-attempts']['default'], a['runs']['steps'][1]['env']['DIRECTORY_ATTEMPTS'])
+")" '1 ${{ inputs.directory-attempts }}' "the action passes the opt-in transfer count to the shell"
+for status in 1 0; do
+  STUB_PARTIAL=$status PER=true DIRECTORY_ATTEMPTS=3 run art reports
+  ok "$RC/$(grep -c '^s3 sync reports s3://b/o/r/1/attempt-1/art/ --size-only ' "$TMP/calls.log")" 0/1 \
+    "a partial transfer (exit $status) is repaired once and checked again"
+  ok "$(cat "$TMP/store/b/o/r/1/attempt-1/art/sub/r2.txt")" nested "sync restores a missing nested file"
+  ok "$(wc -c < "$TMP/store/b/o/r/1/attempt-1/art/empty.txt" | tr -d ' ')" 0 "sync repairs a wrong size"
+done
+KEEP=1 PER=true DIRECTORY_ATTEMPTS=3 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "a separate invocation still rejects an occupied prefix"
+STUB_PARTIAL=1 PER=true run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/1 "default makes a single transfer"
+PER=true DIRECTORY_ATTEMPTS=4 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 0/1 "complete upload needs no retry"
+STUB_PARTIAL=1 STUB_FAIL_SYNC=1 PER=true DIRECTORY_ATTEMPTS=3 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/3 "persistent failure exhausts the specified attempts"
+STUB_PARTIAL=0 STUB_IGNORE_SYNC=1 PER=true DIRECTORY_ATTEMPTS=2 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/2 "sync returning zero without restoring objects still fails"
+STUB_LIST_FAIL=1 PER=true DIRECTORY_ATTEMPTS=2 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/2 "cannot succeed without listing the final files"
+STUB_DENY=1 PER=true DIRECTORY_ATTEMPTS=3 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "an unavailable prefix check stops the first transfer"
+DIRECTORY_ATTEMPTS=2 run art reports
+ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "legacy keys cannot be resumed"
+for path in single.log 'd1 d2'; do
+  PER=true DIRECTORY_ATTEMPTS=2 run art "$path"
+  ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "reject retry for $path"
+done
+for n in 0 5 -1 false; do
+  PER=true DIRECTORY_ATTEMPTS=$n run art reports
+  ok "$RC/$(wc -l < "$TMP/calls.log")" 1/0 "reject invalid attempt count $n"
+done
 
 run art 'no-such-*' error;  ok "$RC" 1 "if-no-files-found=error fails the step"
 run art 'no-such-*' ignore; ok "$RC" 0 "if-no-files-found=ignore passes"
