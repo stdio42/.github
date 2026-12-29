@@ -38,6 +38,12 @@ inputs:
       existing download paths are built on.
     required: false
     default: 'false'
+  directory-attempts:
+    description: >-
+      Total transfer attempts (1 to 4). With one directory and per-attempt
+      enabled, retry missing or incomplete files in the same upload.
+    required: false
+    default: '1'
 
 outputs:
   s3-uri:
@@ -100,6 +106,7 @@ runs:
         ENDPOINT: ${{ inputs.endpoint }}
         ON_MISSING: ${{ inputs.if-no-files-found }}
         PER_ATTEMPT: ${{ inputs.per-attempt }}
+        DIRECTORY_ATTEMPTS: ${{ inputs.directory-attempts }}
         # With no region configured, aws-cli v2 asks the EC2 metadata service
         # for one on every client it builds -- 2 s of connect timeouts each,
         # ~6 s per `aws s3` call on our runners, for an endpoint that is not AWS.
@@ -174,6 +181,19 @@ runs:
           esac
         fi
 
+        # Only a fresh prefix can be resumed by comparing sizes. Other
+        # invocations must still pass the empty-prefix check below.
+        attempts="${DIRECTORY_ATTEMPTS:-1}"
+        case "$attempts" in
+          1) ;;
+          2|3|4)
+            if [ "$PER_ATTEMPT" != true ] || [ "${#MATCHES[@]}" -ne 1 ] || [ ! -d "${MATCHES[0]}" ]; then
+              echo "::error::directory-attempts above 1 requires one directory and per-attempt=true"
+              exit 1
+            fi ;;
+          *) echo "::error::directory-attempts must be 1, 2, 3 or 4"; exit 1 ;;
+        esac
+
         # "<key><TAB><size>" for every file that should end up in the bucket.
         EXPECTED="$(mktemp "${RUNNER_TEMP:-/tmp}/upload-s3.XXXXXX")"
         LISTED="$(mktemp "${RUNNER_TEMP:-/tmp}/upload-s3.XXXXXX")"
@@ -222,11 +242,6 @@ runs:
           fi
         done
 
-        if [ "$rc" -ne 0 ]; then
-          echo "::error::upload to ${DEST} failed (exit $rc)"
-          exit "$rc"
-        fi
-
         # The exit code alone is not proof. aws-cli 2.36 exits 0 when every attempt
         # got no HTTP response: the failure handler hits an AttributeError on the
         # missing response and the error is swallowed. stdio42/jojo's nightly
@@ -246,17 +261,34 @@ runs:
           mv "$LISTED" "$EXPECTED"
         fi
 
-        if ! aws s3 ls "${DEST}/" --recursive --endpoint-url "${ENDPOINT}" > "$LISTED"; then
-          echo "::error::could not list ${DEST} to verify the upload"
-          exit 1
-        fi
-        MISSING="$(LC_ALL=C comm -23 <(LC_ALL=C sort "$EXPECTED") \
-          <(awk '{ s = $3; sub(/^[^ ]+ +[^ ]+ +[0-9]+ /, ""); print $0 "\t" s }' "$LISTED" | LC_ALL=C sort))"
-        if [ -n "$MISSING" ]; then
-          echo "::error::aws reported success, but $(printf '%s\n' "$MISSING" | wc -l | tr -d ' ') file(s) are not in ${DEST} at their local size"
-          printf '%s\n' "$MISSING" | head -20
-          exit 1
-        fi
+        attempt=1
+        while :; do
+          if [ "$rc" -ne 0 ]; then
+            failure="upload to ${DEST} failed (exit $rc)"
+          elif ! aws s3 ls "${DEST}/" --recursive --endpoint-url "${ENDPOINT}" > "$LISTED"; then
+            failure="could not list ${DEST} to verify the upload"
+            rc=1
+          else
+            MISSING="$(LC_ALL=C comm -23 <(LC_ALL=C sort "$EXPECTED") \
+              <(awk '{ s = $3; sub(/^[^ ]+ +[^ ]+ +[0-9]+ /, ""); print $0 "\t" s }' "$LISTED" | LC_ALL=C sort))"
+            if [ -z "$MISSING" ]; then break; fi
+            failure="$(printf '%s\n' "$MISSING" | wc -l | tr -d ' ') file(s) are not in ${DEST} at their local size"
+            printf '%s\n' "$MISSING" | sed -n '1,20p'
+            rc=1
+          fi
+          if [ "$attempt" -ge "$attempts" ]; then
+            echo "::error::$failure"
+            exit "$rc"
+          fi
+          echo "::warning::$failure. Retrying the incomplete directory ($((attempt + 1))/$attempts)."
+          sleep "$((2 * attempt))"
+          attempt=$((attempt + 1))
+          rc=0
+          # The source is fixed for this step. Keep complete objects and
+          # check the whole prefix against the original manifest after sync.
+          aws s3 sync "${MATCHES[0]}" "${DEST}/" --size-only \
+            --only-show-errors --endpoint-url "${ENDPOINT}" || rc=$?
+        done
 
         # The clickable artifact link is gone, so print where things landed.
         echo "::notice::artifacts at ${DEST}"
